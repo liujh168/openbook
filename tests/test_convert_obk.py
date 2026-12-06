@@ -156,6 +156,69 @@ class ConvertObkTests(unittest.TestCase):
         with self.assertRaisesRegex(co.BookError, "nonnegative integer"):
             co.import_obk(path, co.BookBuilder(), self.randoms)
 
+    def test_extended_crosses_disabled_and_zero_weight_moves(self):
+        child = self.start.apply(co.decode_obk_move(0xAAA7))
+        reply = child.apply(co.decode_obk_move(0x3A59))
+
+        def signed_key(board):
+            return struct.unpack("<q", struct.pack("<Q", co.obk_key(board)))[0]
+
+        path = self.create_obk([
+            (signed_key(self.start), 0, 1, 0, 0, 0),       # invalid coordinates
+            (signed_key(self.start), 0x3334, 1, 0, 0, 0),  # illegal on this board
+            (signed_key(self.start), 0xAAA7, 9, 0, 0, 0),
+            (signed_key(child), 0x3A59, 0, 0, 0, 1),
+            (signed_key(reply), 0x9585, 7, 0, 0, 1),
+        ])
+        output = self.root / "book.bin"
+        for options in ({}, {"coverage": "reachable"}, {"coverage": "extended", "max_plies": 2}):
+            with self.subTest(options=options):
+                builder, _, _ = co.make_book(path, output, **options)
+                self.assertEqual(builder.entries(), [])
+
+        builder, stats, _ = co.make_book(path, output, max_plies=3, coverage="extended")
+        self.assertEqual(builder.entries(), [(co.jqxq_key(reply, self.randoms), 0x9585, 7, 0)])
+        self.assertEqual(stats.disabled_records, 3)
+        self.assertEqual(stats.zero_weight_records, 1)
+        self.assertEqual(stats.illegal_disabled_records, 2)
+        self.assertIn("rowid 1", stats.illegal_disabled_examples[0])
+        self.assertIn("rowid 2", stats.illegal_disabled_examples[1])
+
+    def test_extended_counts_transposed_position_at_shortest_depth_once(self):
+        rows = []
+
+        def add(board, move, enabled):
+            self.assertTrue(board.legal(move))
+            key = struct.unpack("<q", struct.pack("<Q", co.obk_key(board)))[0]
+            rows.append((key, co.encoded_move(move), 5, 0, 0, enabled))
+            return board.apply(move)
+
+        # The pawn advance can also be reached after both horses go out and back.
+        target = add(self.start, (54, 45), 0)
+        board = self.start
+        for move in [(82, 65), (1, 20), (54, 45), (20, 1), (65, 82)]:
+            board = add(board, move, 0)
+        self.assertEqual(board, target)
+        reply = (27, 36)
+        add(target, reply, 1)
+        path = self.create_obk(rows)
+        for limit in (2, None):
+            with self.subTest(limit=limit):
+                builder = co.BookBuilder()
+                stats = co.import_obk(path, builder, self.randoms, max_plies=limit, coverage="extended")
+                self.assertEqual(stats.observations, 1)
+                self.assertEqual(builder.entries(), [
+                    (co.jqxq_key(target, self.randoms), co.encoded_move(reply), 5, 0)])
+
+    def test_extended_rejects_cbl_before_replacing_output(self):
+        path = self.root / "library.dat"
+        path.write_bytes(co.CBL_MAGIC)
+        output = self.root / "book.bin"
+        output.write_bytes(b"original")
+        with self.assertRaisesRegex(co.BookError, "--coverage extended"):
+            co.make_book(path, output, coverage="extended")
+        self.assertEqual(output.read_bytes(), b"original")
+
 
 if __name__ == "__main__":
     unittest.main()

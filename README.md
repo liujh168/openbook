@@ -61,6 +61,8 @@ Python 版 `--db` 按扩展名和文件签名自动识别原始 `.obk` 或 CCBri
 ```bat
 python convert_obk.py
 python convert_obk.py test.obk -o book.bin
+python convert_obk.py test.obk --coverage extended -o extended.bin
+bhobk.exe --book extended.bin --check
 python convert_obk.py other.obk -o book.bin --merge
 python convert_obk.py "中炮对单提马新变.CBL" -o cbl_book.bin
 python convert_obk.py --verify book.bin
@@ -72,14 +74,22 @@ python convert_obk.py --verify book.bin
 
 OBK 转换语义：
 
-- 只接受 `vvalid=1` 的记录，禁用记录不写入，也不沿其继续遍历。
+- 默认 `--coverage reachable` 只沿启用着法遍历。`--coverage extended` 也沿合法禁用着法寻找后续局面。两种模式都只导出 `vvalid=1` 且权重大于零的着法。
+- 扩展模式按距初始局面的最少半回合数访问每个局面一次，多条路径汇合时只计算一次该局面的记录。禁用着法也占用一个半回合。`--coverage extended` 仅适用于 OBK 输入。
 - `count = vwin + vdraw + vlost`；零权重记录可继续遍历，但自身不写入。
 - 重复 `(key, move)` 合并，权重饱和至 65535，`learn=0`。
-- 可达的非法着法会带源 rowid 报错并停止，不猜测或强行转换。
+- 遇到非法启用着法时，转换器报告源 rowid 并终止转换。扩展模式遇到非法禁用着法时跳过该着，继续处理同局面的其他着法，并报告跳过数及最多 20 个带 rowid 和原因的示例。
 - 不可达记录不写入；没有局面键的 `vkey=NULL` 记录也归入不可达统计。
 - `vscore`、分开的胜/和/负、`vmemo`、`vindex` 和禁用记录无法保留在目标格式中。
 
-当前 `test.obk` 完整转换结果为 **377 条记录、285 个局面、6032 字节**。转换结束会报告源记录、输出记录/局面、可达禁用、零权重、不可达及权重饱和统计。
+以随附的 `test.obk` 为例，从空库转换且不限深度时，结果如下。
+
+| OBK 遍历模式 | 输出记录 | 输出局面 | 字节数 |
+|---|---:|---:|---:|
+| `reachable`（默认） | 377 | 285 | 6,032 |
+| `extended` | 17,459 | 17,179 | 279,344 |
+
+按源 rowid 统计，34,400 条启用记录中，默认模式到达 377 条，扩展模式另找回 17,082 条，仍有 16,941 条未到达。命令行的“不可达记录”统计全部源记录，包括启用和禁用记录。
 
 CBL 转换语义：
 
@@ -125,7 +135,7 @@ build.bat
 python -m unittest discover -s tests -v
 ```
 
-测试仅使用 Python 标准库，会先执行实际转换和 `build.bat`。覆盖 OBK/CBL 转换语义、CBL 主变/变着与非法分支、CBL FEN/key 查询与校验、mailbox 走法、INTEGER/REAL 高位键、合并饱和、损坏输入、C 查询与分叉，以及 Python OBK/CBL 的已知结果、批量/交互分叉和错误处理。
+命令行回归测试在独立临时目录执行实际转换和 `build.bat`，并调用该目录中新生成的 C 程序查询默认库和扩展库。测试还覆盖禁用分支、深度限制、多路径汇合、CBL 主变与变着、高位键恢复、合并饱和、损坏输入和交互分叉。
 
 ## 文件清单
 

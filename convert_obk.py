@@ -13,7 +13,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -133,6 +133,8 @@ class Stats:
     zero_weight_records: int = 0
     unmatched_records: int = 0
     unmatched_examples: list = field(default_factory=list)
+    illegal_disabled_records: int = 0
+    illegal_disabled_examples: list = field(default_factory=list)
 
 
 class BookBuilder:
@@ -249,8 +251,10 @@ def columns(connection, table):
     return {row[1].lower(): row[1] for row in rows}
 
 
-def import_obk(path, builder, randoms, max_plies=None, stats=None):
+def import_obk(path, builder, randoms, max_plies=None, stats=None, *, coverage="reachable"):
     stats = stats if stats is not None else Stats()
+    if coverage not in ("reachable", "extended"):
+        raise BookError(f"unknown OBK coverage mode: {coverage}")
     if max_plies is not None and max_plies < 0:
         raise BookError("--max-plies must be nonnegative")
     connection = sqlite_readonly(path)
@@ -281,10 +285,13 @@ def import_obk(path, builder, randoms, max_plies=None, stats=None):
 
     stats.sqlite_records += total
     matched = set()
-    pending = [(Board.from_fen(START), 0)]
+    pending = deque([(Board.from_fen(START), 0)])
+    # Extended follows transpositions at their shortest depth, once per position.
+    # Keep the original visit order for compatible reachable-mode conversions.
+    next_position = pending.popleft if coverage == "extended" else pending.pop
     seen = {}
     while pending:
-        board, depth = pending.pop()
+        board, depth = next_position()
         if max_plies is not None and depth >= max_plies:
             continue
         identity = (board.cells, board.side)
@@ -295,19 +302,26 @@ def import_obk(path, builder, randoms, max_plies=None, stats=None):
         for rowid, raw_move, weight, valid in sorted(group):
             matched.add(rowid)
             context = f"{path}:bhobk rowid {rowid}"
-            if not isinstance(valid, int) or isinstance(valid, bool) or valid != 1:
+            enabled = type(valid) is int and valid == 1
+            if not enabled:
                 stats.disabled_records += 1
-                continue
+                if coverage == "reachable":
+                    continue
             try:
                 move = decode_obk_move(raw_move)
                 if not board.legal(move):
                     raise BookError("move is not legal in the matched position")
             except BookError as error:
+                if not enabled:
+                    stats.illegal_disabled_records += 1
+                    if len(stats.illegal_disabled_examples) < 20:
+                        stats.illegal_disabled_examples.append(f"{context}: {error}")
+                    continue
                 raise BookError(f"{context}: {error}")
-            if weight:
+            if enabled and weight:
                 builder.add(jqxq_key(board, randoms), encoded_move(move), weight)
                 stats.observations += 1
-            else:
+            elif enabled:
                 stats.zero_weight_records += 1
             if max_plies is None or depth < max_plies:
                 pending.append((board.apply(move), depth + 1))
@@ -415,7 +429,7 @@ def load_book(path, builder):
     return summary
 
 
-def make_book(input_path, output_path, max_plies=None, merge=False):
+def make_book(input_path, output_path, max_plies=None, merge=False, *, coverage="reachable"):
     randoms = load_jqxq_randoms()
     builder = BookBuilder()
     if merge:
@@ -423,9 +437,11 @@ def make_book(input_path, output_path, max_plies=None, merge=False):
     with Path(input_path).open("rb") as stream:
         signature = stream.read(len(CBL_MAGIC))
     if Path(input_path).suffix.lower() == ".cbl" or signature == CBL_MAGIC:
+        if coverage != "reachable":
+            raise BookError("--coverage extended 仅适用于 OBK 输入")
         stats = import_cbl(input_path, builder, randoms, max_plies=max_plies)
     else:
-        stats = import_obk(input_path, builder, randoms, max_plies=max_plies)
+        stats = import_obk(input_path, builder, randoms, max_plies=max_plies, coverage=coverage)
     data = builder.serialize()
     summary = verify_book(data)
     atomic_write(output_path, data)
@@ -437,6 +453,8 @@ def main(argv=None):
     parser.add_argument("input", nargs="?", default="test.obk", help="源 OBK 或 CBL 文件")
     parser.add_argument("-o", "--output", default="book.bin", help="目标二进制库")
     parser.add_argument("--max-plies", type=int, help="每局最大转换半回合数，默认不限")
+    parser.add_argument("--coverage", choices=("reachable", "extended"), default="reachable",
+                        help="OBK 默认 reachable 仅沿启用着法遍历，extended 也沿合法禁用着法发现后续局面")
     parser.add_argument("--merge", action="store_true", help="读取并合并已有目标库")
     parser.add_argument("--verify", metavar="FILE", help="只校验已有二进制库")
     args = parser.parse_args(argv)
@@ -446,7 +464,7 @@ def main(argv=None):
             print("校验通过: entries={entries} positions={positions} bytes={bytes}".format(**summary))
             return 0
         builder, stats, summary = make_book(
-            args.input, args.output, args.max_plies, merge=args.merge)
+            args.input, args.output, args.max_plies, merge=args.merge, coverage=args.coverage)
         if stats.source_format == "CBL":
             print(f"CBL 棋谱: {stats.cbl_games}")
             print(f"CBL 着法: {stats.cbl_moves}")
@@ -458,6 +476,10 @@ def main(argv=None):
         print(f"输出局面: {summary['positions']}")
         if stats.source_format == "OBK":
             print(f"可达禁用记录: {stats.disabled_records}")
+            if args.coverage == "extended":
+                print(f"扩展遍历跳过的非法禁用记录: {stats.illegal_disabled_records}")
+                for example in stats.illegal_disabled_examples:
+                    print(f"非法禁用示例: {example}")
             print(f"零权重记录: {stats.zero_weight_records}")
             print(f"不可达记录: {stats.unmatched_records}")
         print(f"权重饱和次数: {builder.saturations}")
